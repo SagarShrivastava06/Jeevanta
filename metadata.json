@@ -1,0 +1,7 @@
+{
+  "name": "Jeevanta",
+  "description": "Smart Healthcare & Emergency Response Ecosystem connecting patients, hospitals, blood donors, and ambulances.",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
