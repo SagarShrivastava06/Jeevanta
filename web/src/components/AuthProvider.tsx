@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -21,6 +22,12 @@ import {
   updateProfile as firebaseUpdateProfile,
 } from "firebase/auth";
 import { getFirebaseAuth, isFirebaseConfigured } from "@/lib/firebase";
+import {
+  fetchCurrentBackendUser,
+  syncFirebaseUser,
+  mapBackendUserToProfile,
+  updateBackendProfile,
+} from "@/lib/healthcare-auth";
 import {
   ensureSeededPatientData,
   generateSalt,
@@ -58,7 +65,7 @@ interface AuthContextValue {
   signIn: (input: SignInInput) => Promise<UserProfile>;
   signOut: () => Promise<void>;
   sendPasswordReset: (email: string) => Promise<string>;
-  updateProfile: (patch: Partial<UserProfile>) => void;
+  updateProfile: (patch: Partial<UserProfile>) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -93,40 +100,71 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ? "firebase"
     : "local-preview";
 
+  const authActionInProgress = useRef(false);
+
   useEffect(() => {
     const firebaseAuth = getFirebaseAuth();
+
     if (firebaseAuth) {
-      const unsubscribe = onAuthStateChanged(firebaseAuth, (fbUser) => {
+      let active = true;
+
+      const unsubscribe = onAuthStateChanged(firebaseAuth, async (fbUser) => {
+        if (authActionInProgress.current) return;
+
         if (!fbUser) {
           setUser(null);
           saveSession(null);
           setIsLoading(false);
           return;
         }
-        const stored = loadUserProfile(fbUser.uid);
-        const currentSession = loadSession();
-        const role: UserRole = stored?.role ?? currentSession?.role ?? "patient";
-        const profile: UserProfile = stored ?? {
-          id: fbUser.uid,
-          role,
-          fullName: fbUser.displayName ?? "Jeevanta User",
-          email: fbUser.email ?? "",
-          phone: fbUser.phoneNumber ?? "",
-          createdAt: new Date().toISOString(),
-          notificationPrefs: {
-            appointments: true,
-            labReports: true,
-            messages: true,
-            emergencyAlerts: true,
-          },
-        };
-        if (profile.role === "patient") {
-          ensureSeededPatientData(profile.id, profile.fullName);
+
+        try {
+          const stored = loadUserProfile(fbUser.uid);
+          const currentSession = loadSession();
+
+          const backendUser = await fetchCurrentBackendUser(fbUser);
+
+          if (!active) return;
+
+          if (backendUser.account_status !== "active") {
+            throw new Error(
+              "Your account is not active. Please contact Jeevanta support."
+            );
+          }
+
+          const profile = mapBackendUserToProfile(
+            backendUser,
+            fbUser,
+            stored
+          );
+
+          saveSession({
+            userId: profile.id,
+            role: profile.role,
+            rememberMe: currentSession?.rememberMe ?? true,
+            provider: "firebase",
+          });
+
+          if (profile.role === "patient") {
+            ensureSeededPatientData(profile.id, profile.fullName);
+          }
+
+          setUser(profile);
+        } catch (error) {
+          if (!active) return;
+
+          console.error("Backend session verification failed:", error);
+          saveSession(null);
+          setUser(null);
+        } finally {
+          if (active) setIsLoading(false);
         }
-        setUser(profile);
-        setIsLoading(false);
       });
-      return () => unsubscribe();
+
+      return () => {
+        active = false;
+        unsubscribe();
+      };
     }
 
     let active = true;
@@ -146,6 +184,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setIsLoading(false);
     });
+
     return () => {
       active = false;
     };
@@ -158,47 +197,106 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const firebaseAuth = getFirebaseAuth();
     if (firebaseAuth) {
+      let accountCreated = false;
+      authActionInProgress.current = true;
+      setIsLoading(true);
+
       try {
         const credential = await createUserWithEmailAndPassword(
           firebaseAuth,
           email,
           input.password
         );
-        await firebaseUpdateProfile(credential.user, { displayName: fullName });
-        const profile: UserProfile = {
-          id: credential.user.uid,
-          role: input.role,
+        accountCreated = true;
+
+        await firebaseUpdateProfile(credential.user, {
+          displayName: fullName,
+        });
+
+        const backendUser = await syncFirebaseUser(credential.user, {
+          requestedRole: input.role,
           fullName,
-          email,
           phone,
-          organizationName: input.organizationName?.trim() || undefined,
-          createdAt: new Date().toISOString(),
-          notificationPrefs: {
-            appointments: true,
-            labReports: true,
-            messages: true,
-            emergencyAlerts: true,
-          },
-        };
-        const accounts = loadAccounts().filter((a) => a.profile.id !== profile.id);
+          organizationName: input.organizationName?.trim(),
+        });
+
+        if (backendUser.account_status !== "active") {
+          throw new Error(
+            "Your account is not active. Please contact Jeevanta support."
+          );
+        }
+
+        if (backendUser.role !== input.role) {
+          throw new Error(
+            `This account belongs to the ${backendUser.role} portal.`
+          );
+        }
+
+        const profile = mapBackendUserToProfile(
+          backendUser,
+          credential.user,
+          {
+            id: credential.user.uid,
+            role: input.role,
+            fullName,
+            email,
+            phone,
+            organizationName: input.organizationName?.trim() || undefined,
+            createdAt: new Date().toISOString(),
+            notificationPrefs: {
+              appointments: true,
+              labReports: true,
+              messages: true,
+              emergencyAlerts: true,
+            },
+          }
+        );
+
+        const accounts = loadAccounts().filter(
+          (account) => account.profile.id !== profile.id
+        );
+
         saveAccounts([
           ...accounts,
           { profile, passwordSalt: "", passwordHash: "" },
         ]);
+
         saveSession({
           userId: profile.id,
           role: profile.role,
           rememberMe: true,
           provider: "firebase",
         });
+
         if (profile.role === "patient") {
           ensureSeededPatientData(profile.id, profile.fullName);
         }
+
         setUser(profile);
         return profile;
       } catch (err) {
-        const code = (err as { code?: string })?.code ?? "";
-        throw new Error(mapFirebaseError(code));
+        if (accountCreated && firebaseAuth.currentUser) {
+          try {
+            await firebaseSignOut(firebaseAuth);
+          } catch (cleanupError) {
+            console.error("Firebase cleanup failed:", cleanupError);
+          }
+        }
+
+        saveSession(null);
+        setUser(null);
+
+        const code = (err as { code?: string })?.code;
+        throw new Error(
+          code
+            ? mapFirebaseError(code)
+            : err instanceof Error
+              ? err.message
+              : "Account registration failed."
+        );
+      } finally {
+        authActionInProgress.current = false;
+        setIsLoading(false);
       }
     }
 
@@ -255,54 +353,98 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const firebaseAuth = getFirebaseAuth();
 
     if (firebaseAuth) {
+      let signInCompleted = false;
+      authActionInProgress.current = true;
+      setIsLoading(true);
+
       try {
         await setPersistence(
           firebaseAuth,
           input.rememberMe ? browserLocalPersistence : browserSessionPersistence
         );
+
         const credential = await signInWithEmailAndPassword(
           firebaseAuth,
           email,
           input.password
         );
+        signInCompleted = true;
+
         const existing = loadUserProfile(credential.user.uid);
-        if (existing && existing.role !== input.role) {
-          await firebaseSignOut(firebaseAuth);
+
+        const backendUser = await syncFirebaseUser(credential.user, {
+          requestedRole: input.role,
+          fullName:
+            existing?.fullName ??
+            credential.user.displayName ??
+            "Jeevanta User",
+          phone: existing?.phone ?? credential.user.phoneNumber ?? "",
+          organizationName: existing?.organizationName,
+        });
+
+        if (backendUser.account_status !== "active") {
           throw new Error(
-            `This account is registered for the ${existing.role} portal. Please switch portals to sign in.`
+            "Your account is not active. Please contact Jeevanta support."
           );
         }
-        const profile: UserProfile = existing ?? {
-          id: credential.user.uid,
-          role: input.role,
-          fullName: credential.user.displayName ?? "Jeevanta User",
-          email: credential.user.email ?? email,
-          phone: credential.user.phoneNumber ?? "",
-          createdAt: new Date().toISOString(),
-          notificationPrefs: {
-            appointments: true,
-            labReports: true,
-            messages: true,
-            emergencyAlerts: true,
-          },
-        };
+
+        if (backendUser.role !== input.role) {
+          throw new Error(
+            `This account is registered for the ${backendUser.role} portal. Please switch portals to sign in.`
+          );
+        }
+
+        const profile = mapBackendUserToProfile(
+          backendUser,
+          credential.user,
+          existing
+        );
+
+        const accounts = loadAccounts().filter(
+          (account) => account.profile.id !== profile.id
+        );
+
+        saveAccounts([
+          ...accounts,
+          { profile, passwordSalt: "", passwordHash: "" },
+        ]);
+
         saveSession({
           userId: profile.id,
           role: profile.role,
           rememberMe: input.rememberMe,
           provider: "firebase",
         });
+
         if (profile.role === "patient") {
           ensureSeededPatientData(profile.id, profile.fullName);
         }
+
         setUser(profile);
         return profile;
       } catch (err) {
-        if (err instanceof Error && err.message.includes("registered for the")) {
-          throw err;
+        if (signInCompleted && firebaseAuth.currentUser) {
+          try {
+            await firebaseSignOut(firebaseAuth);
+          } catch (cleanupError) {
+            console.error("Firebase cleanup failed:", cleanupError);
+          }
         }
-        const code = (err as { code?: string })?.code ?? "";
-        throw new Error(mapFirebaseError(code));
+
+        saveSession(null);
+        setUser(null);
+
+        const code = (err as { code?: string })?.code;
+        throw new Error(
+          code
+            ? mapFirebaseError(code)
+            : err instanceof Error
+              ? err.message
+              : "Sign in failed."
+        );
+      } finally {
+        authActionInProgress.current = false;
+        setIsLoading(false);
       }
     }
 
@@ -361,14 +503,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return "Local preview mode is active — external reset emails are not sent until Firebase Authentication credentials are configured.";
   }, []);
 
-  const updateProfile = useCallback((patch: Partial<UserProfile>) => {
-    setUser((prev) => {
-      if (!prev) return prev;
-      const updated = { ...prev, ...patch };
-      updateStoredProfile(updated);
-      return updated;
-    });
-  }, []);
+const updateProfile = useCallback(
+  async (patch: Partial<UserProfile>): Promise<void> => {
+    const firebaseAuth = getFirebaseAuth();
+    const currentUser = user;
+
+    if (!currentUser) {
+      throw new Error("Please sign in to update your profile.");
+    }
+
+    if (firebaseAuth?.currentUser) {
+      await updateBackendProfile(firebaseAuth.currentUser, patch);
+    }
+
+    const updated = { ...currentUser, ...patch };
+
+    updateStoredProfile(updated);
+    setUser(updated);
+  },
+  [user],
+);
 
   const value = useMemo<AuthContextValue>(
     () => ({

@@ -232,9 +232,11 @@ export default function PatientDashboardClient() {
     setEmergencies(nextAll.filter((e) => e.patientId === user.id));
   };
 
-  const handleSaveProfile = (e: FormEvent) => {
-    e.preventDefault();
-    updateProfile({
+  const handleSaveProfile = async (e: FormEvent) => {
+  e.preventDefault();
+
+  try {
+    await updateProfile({
       fullName: profileName.trim() || user.fullName,
       phone: profilePhone.trim(),
       bloodGroup: profileBlood,
@@ -244,9 +246,18 @@ export default function PatientDashboardClient() {
       emergencyContactName: profileContactName.trim(),
       emergencyContactPhone: profileContactPhone.trim(),
     });
+
     setProfileSaved(true);
     window.setTimeout(() => setProfileSaved(false), 3000);
-  };
+  } catch (error) {
+    console.error("Profile update failed:", error);
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : "Unable to save profile. Please try again."
+    );
+  }
+};
 
   const handleLogout = async () => {
     await signOut();
@@ -846,18 +857,27 @@ export default function PatientDashboardClient() {
                       <input
                         type="checkbox"
                         checked={checked}
-                        onChange={(e) =>
-                          updateProfile({
-                            notificationPrefs: {
-                              appointments: user.notificationPrefs?.appointments ?? true,
-                              labReports: user.notificationPrefs?.labReports ?? true,
-                              messages: user.notificationPrefs?.messages ?? true,
-                              emergencyAlerts:
-                                user.notificationPrefs?.emergencyAlerts ?? true,
-                              [key]: e.target.checked,
-                            },
-                          })
-                        }
+                        onChange={async (e) => {
+  try {
+    await updateProfile({
+      notificationPrefs: {
+        appointments: user.notificationPrefs?.appointments ?? true,
+        labReports: user.notificationPrefs?.labReports ?? true,
+        messages: user.notificationPrefs?.messages ?? true,
+        emergencyAlerts:
+          user.notificationPrefs?.emergencyAlerts ?? true,
+        [key]: e.target.checked,
+      },
+    });
+  } catch (error) {
+    console.error("Notification preference update failed:", error);
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : "Unable to update notification settings."
+    );
+  }
+}}
                         className="h-4 w-4 rounded border-slate-300 text-[#0F4C81]"
                       />
                     </label>

@@ -81,8 +81,15 @@ async def get_verified_firebase_token(
         )
 
     try:
-        decoded = firebase_auth.verify_id_token(creds.credentials, check_revoked=True)
+        decoded = firebase_auth.verify_id_token(
+            creds.credentials,
+            check_revoked=True,
+        )
     except Exception as exc:
+        logger.exception(
+            "Firebase ID token verification failed. Error type: %s",
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid, expired, or revoked Firebase ID token.",
